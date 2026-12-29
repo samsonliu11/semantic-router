@@ -3,60 +3,37 @@
  *
  * Pure functions that operate on DSL source text to add, update, and delete
  * entities (models, signals, routes, plugins). These work by finding
- * the relevant block in the DSL text using regex-based matching and brace counting
- * outside strings and comments, then performing surgical string replacements.
+ * the relevant block in the DSL text by the rules of the DSL parser (dslBlocks.ts),
+ * then performing surgical string replacements.
  *
  * After each mutation, the caller should call parseAST() to refresh the AST.
  */
 
 import type { BoolExprNode, DSLFieldObject, DSLFieldValue } from '@/types/dsl'
 
+import { listBlocks, type DslBlock } from './dslBlocks'
 import { keepRouteSettingsOutsideForm } from './dslRouteBlock'
 
 // ---------- Block finding ----------
 
 interface BlockSpan {
-  start: number  // char index of block start (e.g., "SIGNAL keyword ...")
+  start: number  // char index of block start, including its indentation
+  open: number   // char index of its opening brace
   end: number    // char index after closing brace + newline
   body: string   // the full block text
 }
 
-/**
- * Index of the `}` that closes the first `{` at or after `from`, or -1 when that block does not
- * close. As in the DSL lexer (pkg/dsl/parser.go), braces in strings and # line comments are not
- * structural. A backslash in a string escapes the next character; an unterminated string runs to
- * the end of the source.
- */
-export function findBlockClose(src: string, from: number): number {
-  let depth = 0
-  for (let i = from; i < src.length; i++) {
-    switch (src[i]) {
-      case '"':
-        for (i++; i < src.length && src[i] !== '"'; i++) {
-          if (src[i] === '\\') i++
-        }
-        break
-      case '#':
-        while (i < src.length && src[i] !== '\n') i++
-        break
-      case '{':
-        depth++
-        break
-      case '}':
-        depth--
-        if (depth === 0) return i
-    }
-  }
-  return -1
-}
-
-// The block from start through its closing brace at close, with the line breaks after it.
-function blockSpan(src: string, start: number, close: number): BlockSpan {
-  let end = close + 1
+// The block with the indentation before it and the line breaks after it.
+function blockSpan(src: string, block: DslBlock): BlockSpan {
+  let start = block.start
+  while (src[start - 1] === ' ' || src[start - 1] === '\t') start--
+  // Another block can end on the same line.
+  if (start > 0 && src[start - 1] !== '\n') start = block.start
+  let end = block.close + 1
   while (end < src.length && (src[end] === '\n' || src[end] === '\r')) {
     end++
   }
-  return { start, end, body: src.slice(start, end) }
+  return { start, open: block.open, end, body: src.slice(start, end) }
 }
 
 /**
@@ -68,37 +45,42 @@ export function findBlock(
   src: string,
   construct: 'MODEL' | 'SIGNAL' | 'ROUTE' | 'PLUGIN' | 'PROJECTION',
   subType: string | null,
-  name: string | null,
+  name: string,
 ): BlockSpan | null {
-  // Build a regex to find the block header
-  let pattern: string
-  if (construct === 'MODEL') {
-    pattern = `^MODEL\\s+${dslNamePattern(name!)}\\s*\\{`
-  } else if (construct === 'SIGNAL' && subType) {
-    pattern = name
-      ? `^SIGNAL\\s+${escRe(subType)}\\s+${dslNamePattern(name)}\\s*\\{`
-      : `^SIGNAL\\s+${escRe(subType)}\\s+\\S+\\s*\\{`
-  } else if (construct === 'ROUTE') {
-    pattern = dslHeaderPattern('ROUTE', name!)
-  } else if (construct === 'PLUGIN' && subType) {
-    pattern = `^PLUGIN\\s+${dslNamePattern(name!)}\\s+${escRe(subType)}\\s*\\{`
-  } else if (construct === 'PROJECTION' && subType) {
-    pattern = `^PROJECTION\\s+${escRe(subType)}\\s+${dslNamePattern(name!)}\\s*\\{`
-  } else {
-    // Generic fallback
-    const parts: string[] = [construct]
-    if (subType) parts.push(escRe(subType))
-    if (name) parts.push(escRe(name))
-    pattern = `^${parts.join('\\s+')}\\s*\\{`
+  const block = listBlocks(src).find(
+    (candidate) =>
+      candidate.keyword === construct && candidate.type === subType && candidate.name === name,
+  )
+  return block ? blockSpan(src, block) : null
+}
+
+// The removed span ends with its line breaks, so only those before it can add up to blank lines.
+function removeBlock(src: string, block: BlockSpan): string {
+  return src.slice(0, block.start).replace(/(\r?\n){3,}$/, '$1$1') + src.slice(block.end)
+}
+
+/**
+ * Insert a block after the last block of the first construct that the source has, or return null
+ * when it has none of them.
+ */
+function insertAfterLastBlock(src: string, constructs: string[], newBlock: string): string | null {
+  const blocks = listBlocks(src)
+  for (const construct of constructs) {
+    const last = blocks.filter((block) => block.keyword === construct).pop()
+    if (last) {
+      const { end } = blockSpan(src, last)
+      return src.slice(0, end) + '\n' + newBlock + src.slice(end)
+    }
   }
+  return null
+}
 
-  const regex = new RegExp(pattern, 'm')
-  const match = regex.exec(src)
-  if (!match) return null
-
-  // Start at the header's own brace: header strings may contain braces.
-  const close = findBlockClose(src, match.index + match[0].length - 1)
-  return close < 0 ? null : blockSpan(src, match.index, close)
+function insertAtTop(src: string, newBlock: string): string {
+  const firstNonCommentLine = findFirstNonCommentLine(src)
+  const comments = src.slice(0, firstNonCommentLine)
+  // A recipe body can end in a comment that has no line break of its own.
+  const separator = comments && !comments.endsWith('\n') ? '\n' : ''
+  return comments + separator + newBlock + '\n' + src.slice(firstNonCommentLine)
 }
 
 // ---------- Model mutations ----------
@@ -130,34 +112,7 @@ export function addModel(
   const body = serializeFields(fields)
   const newBlock = `MODEL ${formatDslName(name)} {\n${body}\n}\n`
 
-  const modelPattern = /^MODEL\s+(?:"[^"]+"|\S+)\s*\{/gm
-  let lastMatch: RegExpExecArray | null = null
-  let m: RegExpExecArray | null
-  while ((m = modelPattern.exec(src)) !== null) {
-    lastMatch = m
-  }
-
-  if (lastMatch) {
-    const lastBlock = findBlockFromIndex(src, lastMatch.index)
-    if (lastBlock) {
-      return src.slice(0, lastBlock.end) + '\n' + newBlock + src.slice(lastBlock.end)
-    }
-  }
-
-  const signalPattern = /^SIGNAL\s+\S+\s+\S+\s*\{/gm
-  let lastSignal: RegExpExecArray | null = null
-  while ((m = signalPattern.exec(src)) !== null) {
-    lastSignal = m
-  }
-  if (lastSignal) {
-    const lastBlock = findBlockFromIndex(src, lastSignal.index)
-    if (lastBlock) {
-      return src.slice(0, lastBlock.end) + '\n' + newBlock + src.slice(lastBlock.end)
-    }
-  }
-
-  const firstNonCommentLine = findFirstNonCommentLine(src)
-  return src.slice(0, firstNonCommentLine) + newBlock + '\n' + src.slice(firstNonCommentLine)
+  return insertAfterLastBlock(src, ['MODEL', 'SIGNAL'], newBlock) ?? insertAtTop(src, newBlock)
 }
 
 /**
@@ -166,10 +121,7 @@ export function addModel(
 export function deleteModel(src: string, name: string): string {
   const block = findBlock(src, 'MODEL', null, name)
   if (!block) return src
-
-  let result = src.slice(0, block.start) + src.slice(block.end)
-  result = result.replace(/\n{3,}/g, '\n\n')
-  return result
+  return removeBlock(src, block)
 }
 
 // ---------- Signal mutations ----------
@@ -279,25 +231,7 @@ export function addSignal(
   const body = serializeFields(fields)
   const newBlock = `SIGNAL ${signalType} ${formatDslName(name)} {\n${body}\n}\n`
 
-  // Find last SIGNAL block
-  const signalPattern = /^SIGNAL\s+\S+\s+\S+\s*\{/gm
-  let lastMatch: RegExpExecArray | null = null
-  let m: RegExpExecArray | null
-  while ((m = signalPattern.exec(src)) !== null) {
-    lastMatch = m
-  }
-
-  if (lastMatch) {
-    // Find the end of the last signal block
-    const lastBlock = findBlockFromIndex(src, lastMatch.index)
-    if (lastBlock) {
-      return src.slice(0, lastBlock.end) + '\n' + newBlock + src.slice(lastBlock.end)
-    }
-  }
-
-  // No existing signals — insert at top (after any comments)
-  const firstNonCommentLine = findFirstNonCommentLine(src)
-  return src.slice(0, firstNonCommentLine) + newBlock + '\n' + src.slice(firstNonCommentLine)
+  return insertAfterLastBlock(src, ['SIGNAL'], newBlock) ?? insertAtTop(src, newBlock)
 }
 
 /**
@@ -306,11 +240,7 @@ export function addSignal(
 export function deleteSignal(src: string, signalType: string, name: string): string {
   const block = findBlock(src, 'SIGNAL', signalType, name)
   if (!block) return src
-
-  // Remove extra blank lines left behind
-  let result = src.slice(0, block.start) + src.slice(block.end)
-  result = result.replace(/\n{3,}/g, '\n\n')
-  return result
+  return removeBlock(src, block)
 }
 
 function buildNamedBlock(
@@ -319,30 +249,6 @@ function buildNamedBlock(
 ): string {
   const body = serializeFields(fields)
   return `${header} {\n${body}\n}\n`
-}
-
-function insertAfterLastBlock(
-  src: string,
-  patterns: RegExp[],
-  newBlock: string,
-): string {
-  for (const pattern of patterns) {
-    let lastMatch: RegExpExecArray | null = null
-    let match: RegExpExecArray | null
-    while ((match = pattern.exec(src)) !== null) {
-      lastMatch = match
-    }
-    if (!lastMatch) {
-      continue
-    }
-    const lastBlock = findBlockFromIndex(src, lastMatch.index)
-    if (lastBlock) {
-      return src.slice(0, lastBlock.end) + '\n' + newBlock + src.slice(lastBlock.end)
-    }
-  }
-
-  const firstNonCommentLine = findFirstNonCommentLine(src)
-  return src.slice(0, firstNonCommentLine) + newBlock + '\n' + src.slice(firstNonCommentLine)
 }
 
 export function updateProjectionPartition(
@@ -362,18 +268,13 @@ export function addProjectionPartition(
   fields: DSLFieldObject,
 ): string {
   const newBlock = buildNamedBlock(`PROJECTION partition ${formatDslName(name)}`, fields)
-  return insertAfterLastBlock(src, [
-    /^PROJECTION\s+\S+\s+(?:"[^"]+"|\S+)\s*\{/gm,
-    /^SIGNAL\s+\S+\s+(?:"[^"]+"|\S+)\s*\{/gm,
-  ], newBlock)
+  return insertAfterLastBlock(src, ['PROJECTION', 'SIGNAL'], newBlock) ?? insertAtTop(src, newBlock)
 }
 
 export function deleteProjectionPartition(src: string, name: string): string {
   const block = findBlock(src, 'PROJECTION', 'partition', name)
   if (!block) return src
-  let result = src.slice(0, block.start) + src.slice(block.end)
-  result = result.replace(/\n{3,}/g, '\n\n')
-  return result
+  return removeBlock(src, block)
 }
 
 export function updateProjection(
@@ -395,10 +296,7 @@ export function addProjection(
   fields: DSLFieldObject,
 ): string {
   const newBlock = buildNamedBlock(`PROJECTION ${kind} ${formatDslName(name)}`, fields)
-  return insertAfterLastBlock(src, [
-    /^PROJECTION\s+\S+\s+(?:"[^"]+"|\S+)\s*\{/gm,
-    /^SIGNAL\s+\S+\s+(?:"[^"]+"|\S+)\s*\{/gm,
-  ], newBlock)
+  return insertAfterLastBlock(src, ['PROJECTION', 'SIGNAL'], newBlock) ?? insertAtTop(src, newBlock)
 }
 
 export function deleteProjection(
@@ -408,9 +306,7 @@ export function deleteProjection(
 ): string {
   const block = findBlock(src, 'PROJECTION', kind, name)
   if (!block) return src
-  let result = src.slice(0, block.start) + src.slice(block.end)
-  result = result.replace(/\n{3,}/g, '\n\n')
-  return result
+  return removeBlock(src, block)
 }
 
 /**
@@ -442,35 +338,7 @@ export function addPlugin(
   const body = serializeFields(fields)
   const newBlock = `PLUGIN ${formatDslName(name)} ${pluginType} {\n${body}\n}\n`
 
-  // Find insertion point — after last PLUGIN or after last SIGNAL
-  const pluginPattern = /^PLUGIN\s+\S+\s+\S+\s*\{/gm
-  let lastMatch: RegExpExecArray | null = null
-  let m: RegExpExecArray | null
-  while ((m = pluginPattern.exec(src)) !== null) {
-    lastMatch = m
-  }
-
-  if (lastMatch) {
-    const lastBlock = findBlockFromIndex(src, lastMatch.index)
-    if (lastBlock) {
-      return src.slice(0, lastBlock.end) + '\n' + newBlock + src.slice(lastBlock.end)
-    }
-  }
-
-  // No plugins — insert after signals
-  const signalPattern2 = /^SIGNAL\s+\S+\s+\S+\s*\{/gm
-  let lastSig: RegExpExecArray | null = null
-  while ((m = signalPattern2.exec(src)) !== null) {
-    lastSig = m
-  }
-  if (lastSig) {
-    const lastBlock = findBlockFromIndex(src, lastSig.index)
-    if (lastBlock) {
-      return src.slice(0, lastBlock.end) + '\n' + newBlock + src.slice(lastBlock.end)
-    }
-  }
-
-  return src + '\n' + newBlock
+  return insertAfterLastBlock(src, ['PLUGIN', 'SIGNAL'], newBlock) ?? src + '\n' + newBlock
 }
 
 /**
@@ -479,9 +347,7 @@ export function addPlugin(
 export function deletePlugin(src: string, name: string, pluginType: string): string {
   const block = findBlock(src, 'PLUGIN', pluginType, name)
   if (!block) return src
-  let result = src.slice(0, block.start) + src.slice(block.end)
-  result = result.replace(/\n{3,}/g, '\n\n')
-  return result
+  return removeBlock(src, block)
 }
 
 /**
@@ -490,9 +356,7 @@ export function deletePlugin(src: string, name: string, pluginType: string): str
 export function deleteRoute(src: string, name: string): string {
   const block = findBlock(src, 'ROUTE', null, name)
   if (!block) return src
-  let result = src.slice(0, block.start) + src.slice(block.end)
-  result = result.replace(/\n{3,}/g, '\n\n')
-  return result
+  return removeBlock(src, block)
 }
 
 // ---------- Route mutations ----------
@@ -624,35 +488,7 @@ export function addRoute(
   const body = serializeRouteBody(input)
   const newBlock = `ROUTE ${formatDslName(name)}${descPart} {\n${body}\n}\n`
 
-  // Find last ROUTE block
-  const routePattern = /^ROUTE\s+\S+/gm
-  let lastMatch: RegExpExecArray | null = null
-  let m: RegExpExecArray | null
-  while ((m = routePattern.exec(src)) !== null) {
-    lastMatch = m
-  }
-
-  if (lastMatch) {
-    const lastBlock = findBlockFromIndex(src, lastMatch.index)
-    if (lastBlock) {
-      return src.slice(0, lastBlock.end) + '\n' + newBlock + src.slice(lastBlock.end)
-    }
-  }
-
-  // No routes — insert after signals
-  const signalPattern2 = /^SIGNAL\s+\S+\s+\S+\s*\{/gm
-  let lastSig: RegExpExecArray | null = null
-  while ((m = signalPattern2.exec(src)) !== null) {
-    lastSig = m
-  }
-  if (lastSig) {
-    const lastBlock = findBlockFromIndex(src, lastSig.index)
-    if (lastBlock) {
-      return src.slice(0, lastBlock.end) + '\n' + newBlock + src.slice(lastBlock.end)
-    }
-  }
-
-  return src + '\n' + newBlock
+  return insertAfterLastBlock(src, ['ROUTE', 'SIGNAL'], newBlock) ?? src + '\n' + newBlock
 }
 
 /**
@@ -736,38 +572,14 @@ export function renameSignal(
   const block = findBlock(src, 'SIGNAL', signalType, oldName)
   if (!block) return src
 
-  const newHeader = block.body.replace(
-    new RegExp(`^SIGNAL\\s+${escRe(signalType)}\\s+${escRe(oldName)}`),
-    `SIGNAL ${signalType} ${newName}`,
-  )
-  return src.slice(0, block.start) + newHeader + src.slice(block.end)
+  return `${src.slice(0, block.start)}SIGNAL ${signalType} ${formatDslName(newName)} ${src.slice(block.open)}`
 }
 
 // ---------- Helpers ----------
 
-function escRe(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
-
-function dslNamePattern(name: string): string {
-  return `(?:${escRe(name)}|${escRe(quoteDSLString(name))})`
-}
-
-// Optional header options such as (description = "..."); strings may contain parentheses.
-const HEADER_OPTIONS = String.raw`(?:\((?:[^()"]|"(?:[^"\\]|\\.)*")*\))?`
-
-export function dslHeaderPattern(keyword: 'ROUTE' | 'RECIPE', name: string): string {
-  return `^${keyword}\\s+${dslNamePattern(name)}\\s*${HEADER_OPTIONS}\\s*\\{`
-}
-
 // Bare names must match the DSL lexer's Ident token; anything else is quoted.
 export function formatDslName(name: string): string {
   return /^[A-Za-z_][\w\-./]*$/.test(name) ? name : quoteDSLString(name)
-}
-
-function findBlockFromIndex(src: string, startIndex: number): BlockSpan | null {
-  const close = findBlockClose(src, startIndex)
-  return close < 0 ? null : blockSpan(src, startIndex, close)
 }
 
 function findFirstNonCommentLine(src: string): number {

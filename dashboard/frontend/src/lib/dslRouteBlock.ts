@@ -2,23 +2,14 @@
 // does not edit (on_unknown, TIER, ACTION, FOR, RETENTION, OUTPUT, ...) are carried over as written.
 // If the existing block does not follow the route grammar, the form's block is written alone.
 
+import { nextToken, type Token, type TokenKind } from './dslBlocks'
+
 // What updateRoute writes from the route form.
 const FORM_STATEMENTS = new Set(['PRIORITY', 'WHEN', 'MODEL', 'ALGORITHM', 'PLUGIN', 'DESCRIPTION'])
 const FORM_OPTIONS = new Set(['description'])
 
 const OPENERS = new Set(['(', '[', '{'])
 const CLOSERS = new Set([')', ']', '}'])
-// dslLexer rules (pkg/dsl/parser.go): comment or whitespace, number, string, ident, symbol.
-const TOKEN = /(#[^\n]*|\s+)|([+-]?\d+(?:\.\d+)?)|("(?:[^"\\]|\\.)*")|([A-Za-z_][\w\-./]*)|./y
-
-type TokenKind = 'number' | 'string' | 'ident' | 'symbol'
-
-interface Token {
-  kind: TokenKind
-  text: string
-  start: number
-  end: number
-}
 
 // A header option or body statement as written, keyed by its option name or keyword.
 interface Part {
@@ -37,11 +28,8 @@ interface RouteBlockLayout {
 
 function tokenize(source: string): Token[] {
   const tokens: Token[] = []
-  TOKEN.lastIndex = 0
-  for (let match = TOKEN.exec(source); match; match = TOKEN.exec(source)) {
-    if (match[1]) continue
-    const kind = match[2] ? 'number' : match[3] ? 'string' : match[4] ? 'ident' : 'symbol'
-    tokens.push({ kind, text: match[0], start: match.index, end: TOKEN.lastIndex })
+  for (let next = nextToken(source, 0); next; next = nextToken(source, next.end)) {
+    tokens.push(next)
   }
   return tokens
 }

@@ -1,4 +1,4 @@
-import { dslHeaderPattern, findBlockClose } from '@/lib/dslMutations'
+import { listBlocks } from '@/lib/dslBlocks'
 import type { ASTProgram, ASTProjectionMappingDecl, ASTSignalDecl, SymbolTable } from '@/types/dsl'
 import type { AvailableSignal } from './builderPageTypes'
 
@@ -140,44 +140,65 @@ function dslStringContinuationMask(lines: string[]): boolean[] {
   return continues
 }
 
+// The whitespace that all of these lines start with.
+function sharedIndent(lines: string[]): string {
+  const [first = '', ...rest] = lines.map((line) => line.match(/^[ \t]*/)?.[0] ?? '')
+  let length = first.length
+  for (const indent of rest) {
+    while (!indent.startsWith(first.slice(0, length))) length -= 1
+  }
+  return first.slice(0, length)
+}
+
 export function mutateBuilderRecipeSource(
   source: string,
   recipeName: string | null,
   mutation: (programSource: string) => string,
 ): string {
-  if (!recipeName) return mutation(source)
+  if (recipeName === null) return mutation(source)
 
-  const header = new RegExp(dslHeaderPattern('RECIPE', recipeName), 'm').exec(source)
-  if (!header) return source
+  const recipe = listBlocks(source).find(
+    (block) => block.keyword === 'RECIPE' && block.name === recipeName,
+  )
+  if (!recipe) return source
 
-  const openBrace = header.index + header[0].length - 1
-  const closeBrace = findBlockClose(source, openBrace)
-  if (closeBrace < 0) return source
+  // The body starts below the line of the opening brace, which can end in a comment, and leaves
+  // out the blank lines at both ends.
+  const inner = source.slice(recipe.open + 1, recipe.close)
+  const opening = inner.match(/^[ \t\r]*(?:#[^\n]*)?\n(?:[ \t\r]*\n)*/)?.[0] ?? ''
+  const body = inner.slice(opening.length).trimEnd()
+  const closing = inner.slice(opening.length + body.length)
 
-  const rawBody = source.slice(openBrace + 1, closeBrace)
-  const bodyLines = rawBody
-    .replace(/^\r?\n/, '')
-    .replace(/\r?\n[ \t]*$/, '')
-    .split(/\r?\n/)
+  const bodyLines = body.split('\n')
   const bodyContinues = dslStringContinuationMask(bodyLines)
-  const indents = bodyLines
-    .filter((line, index) => line.trim() && !bodyContinues[index])
-    .map((line) => line.match(/^[ \t]*/)?.[0].length ?? 0)
-  const indentSize = indents.length > 0 ? Math.min(...indents) : 2
-  const indent = ' '.repeat(indentSize || 2)
+  const bodyIndent = sharedIndent(
+    bodyLines.filter((line, index) => line.trim() && !bodyContinues[index]),
+  )
   const dedented = bodyLines
     .map((line, index) =>
-      line.trim() && !bodyContinues[index] ? line.slice(Math.min(indentSize, line.length)) : line,
+      line.trim() && !bodyContinues[index] ? line.slice(bodyIndent.length) : line,
     )
     .join('\n')
-  const mutated = mutation(dedented).trim()
-  const mutatedLines = mutated ? mutated.split('\n') : []
+  const mutated = mutation(dedented)
+  if (mutated === dedented) return source
+
+  const indent = bodyIndent || '  '
+  const mutatedLines = mutated
+    .replace(/^[\r\n]+/, '')
+    .trimEnd()
+    .split('\n')
   const mutatedContinues = dslStringContinuationMask(mutatedLines)
   const reindented = mutatedLines
-    .map((line, index) => (line && !mutatedContinues[index] ? `${indent}${line}` : line))
+    .map((line, index) => (line.trim() && !mutatedContinues[index] ? `${indent}${line}` : line))
     .join('\n')
 
-  return `${source.slice(0, openBrace + 1)}\n${reindented}\n${source.slice(closeBrace)}`
+  return [
+    source.slice(0, recipe.open + 1),
+    opening || '\n',
+    reindented,
+    closing.includes('\n') ? closing : `\n${closing}`,
+    source.slice(recipe.close),
+  ].join('')
 }
 
 export function summarizeBuilderRoutingScopes(
