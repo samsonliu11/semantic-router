@@ -97,6 +97,17 @@ function insertAfterLastOf(src: string, keywords: DslBlockKeyword[], newBlock: s
   return null
 }
 
+/**
+ * Removes a block and shortens the blank lines left in its place. The block's span takes the line
+ * breaks after it, so only the run directly before it is left to shorten. Line breaks elsewhere can
+ * be part of a string's value.
+ */
+function removeBlock(src: string, block: BlockSpan): string {
+  let start = block.start
+  while (src.endsWith('\n\n\n', start)) start--
+  return src.slice(0, start) + src.slice(block.end)
+}
+
 // ---------- Model mutations ----------
 
 /**
@@ -138,11 +149,7 @@ export function addModel(
  */
 export function deleteModel(src: string, name: string): string {
   const block = findBlock(src, 'MODEL', null, name)
-  if (!block) return src
-
-  let result = src.slice(0, block.start) + src.slice(block.end)
-  result = result.replace(/\n{3,}/g, '\n\n')
-  return result
+  return block ? removeBlock(src, block) : src
 }
 
 // ---------- Signal mutations ----------
@@ -264,12 +271,7 @@ export function addSignal(
  */
 export function deleteSignal(src: string, signalType: string, name: string): string {
   const block = findBlock(src, 'SIGNAL', signalType, name)
-  if (!block) return src
-
-  // Remove extra blank lines left behind
-  let result = src.slice(0, block.start) + src.slice(block.end)
-  result = result.replace(/\n{3,}/g, '\n\n')
-  return result
+  return block ? removeBlock(src, block) : src
 }
 
 function buildNamedBlock(
@@ -314,10 +316,7 @@ export function addProjectionPartition(
 
 export function deleteProjectionPartition(src: string, name: string): string {
   const block = findBlock(src, 'PROJECTION', 'partition', name)
-  if (!block) return src
-  let result = src.slice(0, block.start) + src.slice(block.end)
-  result = result.replace(/\n{3,}/g, '\n\n')
-  return result
+  return block ? removeBlock(src, block) : src
 }
 
 export function updateProjection(
@@ -348,10 +347,7 @@ export function deleteProjection(
   name: string,
 ): string {
   const block = findBlock(src, 'PROJECTION', kind, name)
-  if (!block) return src
-  let result = src.slice(0, block.start) + src.slice(block.end)
-  result = result.replace(/\n{3,}/g, '\n\n')
-  return result
+  return block ? removeBlock(src, block) : src
 }
 
 /**
@@ -392,10 +388,7 @@ export function addPlugin(
  */
 export function deletePlugin(src: string, name: string, pluginType: string): string {
   const block = findBlock(src, 'PLUGIN', pluginType, name)
-  if (!block) return src
-  let result = src.slice(0, block.start) + src.slice(block.end)
-  result = result.replace(/\n{3,}/g, '\n\n')
-  return result
+  return block ? removeBlock(src, block) : src
 }
 
 /**
@@ -403,10 +396,7 @@ export function deletePlugin(src: string, name: string, pluginType: string): str
  */
 export function deleteRoute(src: string, name: string): string {
   const block = findBlock(src, 'ROUTE', null, name)
-  if (!block) return src
-  let result = src.slice(0, block.start) + src.slice(block.end)
-  result = result.replace(/\n{3,}/g, '\n\n')
-  return result
+  return block ? removeBlock(src, block) : src
 }
 
 // ---------- Route mutations ----------
