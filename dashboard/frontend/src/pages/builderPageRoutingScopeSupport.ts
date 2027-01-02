@@ -162,10 +162,13 @@ export function mutateBuilderRecipeSource(
   }
 
   const rawBody = source.slice(bodyStart, closeBrace)
+  const firstBreak = rawBody.match(/^\r?\n/)?.[0] ?? '\n'
+  const lastBreak = rawBody.match(/(\r?\n)[ \t]*$/)?.[1] ?? '\n'
+  // Each line keeps its own \r: inside a string it is part of the value.
   const bodyLines = rawBody
     .replace(/^\r?\n/, '')
     .replace(/\r?\n[ \t]*$/, '')
-    .split(/\r?\n/)
+    .split('\n')
   const bodyContinues = dslStringContinuationMask(bodyLines)
   const indents = bodyLines
     .filter((line, index) => line.trim() && !bodyContinues[index])
@@ -181,10 +184,12 @@ export function mutateBuilderRecipeSource(
   const mutatedLines = mutated ? mutated.split('\n') : []
   const mutatedContinues = dslStringContinuationMask(mutatedLines)
   const reindented = mutatedLines
-    .map((line, index) => (line && !mutatedContinues[index] ? `${indent}${line}` : line))
+    .map((line, index) =>
+      line && line !== '\r' && !mutatedContinues[index] ? `${indent}${line}` : line,
+    )
     .join('\n')
 
-  return `${source.slice(0, bodyStart)}\n${reindented}\n${source.slice(closeBrace)}`
+  return `${source.slice(0, bodyStart)}${firstBreak}${reindented}${lastBreak}${source.slice(closeBrace)}`
 }
 
 export function summarizeBuilderRoutingScopes(
